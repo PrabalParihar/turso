@@ -377,7 +377,11 @@ pub(super) fn estimate_rows_per_seek(
                     })
                     .product();
                 return (eq_prefix_rows * range_selectivity).max(1.0)
-                    * join_probe_constant_selectivity;
+                    * analyze_join_probe_constant_selectivity(
+                        ctx,
+                        constraints,
+                        usable_constraint_refs,
+                    );
             }
         }
     }
@@ -487,6 +491,81 @@ fn join_probe_constant_selectivity(
                 value_selectivity, ..
             } => value_selectivity,
             _ => constraint.selectivity,
+        })
+        .product()
+}
+
+/// [join_probe_constant_selectivity] for a seek whose rows per key come from
+/// ANALYZE stats.
+///
+/// The stats average for the whole equality prefix already counts each
+/// constant column of that prefix, so counting the selectivity of the column
+/// again makes the estimate too low. The stats only miss the constant when
+/// the column does not split the keys before it, for example when the
+/// columns before it are unique: then each earlier key has one value of the
+/// constant column, and the average says nothing about a probe with another
+/// value. Thus each constant column counts only for the part of its
+/// selectivity that the stats of its prefix do not already give.
+fn analyze_join_probe_constant_selectivity(
+    ctx: &AnalyzeCtx,
+    constraints: &[Constraint],
+    usable_constraint_refs: &[RangeConstraintRef],
+) -> f64 {
+    let Some(index) = ctx.index else {
+        return 1.0;
+    };
+    let Some(idx_stats) = ctx
+        .stats
+        .table_stats(ctx.rhs_table.namespace.id, ctx.rhs_table.table.name())
+        .and_then(|table_stats| table_stats.index_stat(&index.name))
+    else {
+        return 1.0;
+    };
+    let prefixes = &idx_stats.avg_rows_per_distinct_prefix;
+    let eq_prefix_len = usable_constraint_refs
+        .iter()
+        .take_while(|cref| cref.eq.is_some())
+        .count();
+    let has_join_key = usable_constraint_refs[..eq_prefix_len].iter().any(|cref| {
+        !constraints[cref.eq.as_ref().unwrap().constraint_pos]
+            .lhs_mask
+            .is_empty()
+    });
+    if !has_join_key {
+        return 1.0;
+    }
+    usable_constraint_refs[..eq_prefix_len]
+        .iter()
+        .enumerate()
+        .map(|(key_pos, cref)| {
+            let constraint = &constraints[cref.eq.as_ref().unwrap().constraint_pos];
+            if !constraint.lhs_mask.is_empty() {
+                return 1.0;
+            }
+            let selectivity = match constraint.operator {
+                ConstraintOperator::In {
+                    value_selectivity, ..
+                } => value_selectivity,
+                _ => constraint.selectivity,
+            };
+            // Rows per distinct key before and after this column.
+            let rows_before = if key_pos == 0 {
+                idx_stats.total_rows.map(|rows| rows as f64)
+            } else {
+                prefixes.get(key_pos - 1).map(|&rows| rows as f64)
+            };
+            let (Some(rows_before), Some(&rows_after)) = (rows_before, prefixes.get(key_pos))
+            else {
+                return selectivity;
+            };
+            if rows_before <= 0.0 {
+                return selectivity;
+            }
+            let stats_selectivity = rows_after as f64 / rows_before;
+            if stats_selectivity <= 0.0 {
+                return selectivity;
+            }
+            (selectivity / stats_selectivity).min(1.0)
         })
         .product()
 }

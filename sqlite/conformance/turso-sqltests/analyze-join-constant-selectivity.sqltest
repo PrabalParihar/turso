@@ -1,0 +1,40 @@
+@database :memory:
+
+# After ANALYZE, the sqlite_stat1 average for the (a, b) prefix of t_ab
+# already counts t.b = 7, so a join probe on t must not multiply the
+# selectivity of t.b = 7 again. Both queries should read u before t, as
+# SQLite does. See https://github.com/tursodatabase/turso/issues/14151
+
+setup schema {
+    CREATE TABLE o(a, c);
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE INDEX t_ab ON t(a, b);
+    CREATE INDEX u_x ON u(x);
+    INSERT INTO o VALUES (1,7),(2,7),(3,7);
+    WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<19999)
+      INSERT INTO t SELECT x%20, (x/20)%10 FROM n;
+    WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<1999)
+      INSERT INTO u SELECT x%100 FROM n;
+    ANALYZE;
+}
+
+@setup schema
+test constant-key-column-does-not-change-join-order {
+    EXPLAIN QUERY PLAN SELECT count(*) FROM o, t, u WHERE t.a = o.a AND t.b = 7 AND u.x = o.a;
+}
+expect {
+    1|0|0|SCAN o
+    2|0|0|SEARCH u USING COVERING INDEX u_x (x=?)
+    3|0|0|SEARCH t USING COVERING INDEX t_ab (a=? AND b=?)
+}
+
+@setup schema
+test join-key-columns-keep-join-order {
+    EXPLAIN QUERY PLAN SELECT count(*) FROM o, t, u WHERE t.a = o.a AND t.b = o.c AND u.x = o.a;
+}
+expect {
+    1|0|0|SCAN o
+    2|0|0|SEARCH u USING COVERING INDEX u_x (x=?)
+    3|0|0|SEARCH t USING COVERING INDEX t_ab (a=? AND b=?)
+}
